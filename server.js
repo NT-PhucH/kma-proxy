@@ -7,9 +7,12 @@ const app = express();
 app.use(express.json());
 app.use(express.text({ type: '*/*' }));
 
-const PORTAL_LOGIN_URL = 'http://qldt.actvn.edu.vn/CMCSoft.IU.Web.info/Login.aspx';
+const PORTAL_BASE_URL = 'https://qldt.actvn.edu.vn/CMCSoft.IU.Web.info/';
+const PORTAL_LOGIN_URL = `${PORTAL_BASE_URL}Login.aspx`;
+const PORTAL_TIMETABLE_URL = `${PORTAL_BASE_URL}Reports/Form/StudentTimeTable.aspx`;
 
-const md5 = (str) => crypto.createHash('md5').update(str).digest('hex');
+const md5 = (str) => crypto.createHash('md5').update(str, 'utf8').digest('hex');
+const isMd5Hex = (str) => /^[a-f0-9]{32}$/i.test(str);
 const pad2 = (n) => String(n).padStart(2, '0');
 const formatDateVN = (d) => `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()}`;
 
@@ -144,16 +147,8 @@ function parseGridRegistered(html) {
   return schedules;
 }
 
-async function fetchKmaSchedule(username, password) {
-  const client = axios.create({
-    timeout: 20000,
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36',
-    },
-    validateStatus: () => true,
-  });
-
-  // 1. GET trang Login
+async function attemptPortalLogin(client, username, passwordValue) {
+  // 1. GET trang Login để lấy cookie phiên và các trường ASP.NET (__VIEWSTATE, __EVENTVALIDATION, ...)
   const step1 = await requestFollowCookies(client, 'GET', PORTAL_LOGIN_URL);
   const loginUrl = step1.finalUrl;
   let cookie = step1.cookie;
@@ -164,13 +159,18 @@ async function fetchKmaSchedule(username, password) {
     const name = $login(el).attr('name');
     if (name) form.set(name, $login(el).attr('value') || '');
   });
+  $login('select').each((_, el) => {
+    const name = $login(el).attr('name');
+    if (!name) return;
+    const selectedVal = $login(el).find('option[selected]').attr('value')
+      ?? $login(el).find('option').first().attr('value')
+      ?? '';
+    form.set(name, selectedVal);
+  });
 
-  // Kiểm tra xem trang Login có mã hóa MD5 mật khẩu trước khi submit không
-  const usesMd5 = /md5/i.test(step1.res.data);
   const btnSubmitVal = $login('input[name="btnSubmit"]').attr('value') || 'Đăng nhập';
-
   form.set('txtUserName', username.trim().toUpperCase());
-  form.set('txtPassword', usesMd5 ? md5(password) : password);
+  form.set('txtPassword', passwordValue);
   form.set('btnSubmit', btnSubmitVal);
 
   // 2. POST đăng nhập (giữ nguyên cookie khi redirect sang Home.aspx)
@@ -179,6 +179,7 @@ async function fetchKmaSchedule(username, password) {
     cookie,
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: new URL(loginUrl).origin,
       Referer: loginUrl,
     },
   });
@@ -187,19 +188,48 @@ async function fetchKmaSchedule(username, password) {
   const afterLoginUrl = step2.finalUrl;
   const $home = cheerio.load(step2.res.data);
   const errMsg = $home('#lblErrorInfo').text().trim();
+  const ok = !errMsg && !afterLoginUrl.toLowerCase().includes('login.aspx');
 
-  console.log(`[DEBUG] usesMd5=${usesMd5} | finalUrl=${afterLoginUrl} | errMsg="${errMsg}"`);
+  return { ok, errMsg, afterLoginUrl, cookie, $home };
+}
 
-  if (errMsg || afterLoginUrl.toLowerCase().includes('login.aspx')) {
-    return { ok: false, message: errMsg || 'Sai tài khoản hoặc mật khẩu' };
+async function fetchKmaSchedule(username, password) {
+  const client = axios.create({
+    timeout: 20000,
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36',
+    },
+    validateStatus: () => true,
+  });
+
+  const rawPassword = String(password);
+  const alreadyMd5 = isMd5Hex(rawPassword);
+
+  // Cổng qldt.actvn.edu.vn băm MD5 ở client (onblur="md5(this);").
+  // Nếu client (app KIT) đã gửi sẵn chuỗi MD5 32 ký tự hex thì gửi thẳng để tránh bị băm 2 lần (double-MD5).
+  const candidates = alreadyMd5
+    ? [rawPassword.toLowerCase(), md5(rawPassword)]
+    : [md5(rawPassword)];
+
+  let loginRes = null;
+  for (let i = 0; i < candidates.length; i++) {
+    loginRes = await attemptPortalLogin(client, username, candidates[i]);
+    console.log(
+      `[DEBUG] attempt=${i + 1}/${candidates.length} | pwdLen=${rawPassword.length} | alreadyMd5=${alreadyMd5} | finalUrl=${loginRes.afterLoginUrl} | errMsg="${loginRes.errMsg}"`
+    );
+    if (loginRes.ok) break;
   }
 
+  if (!loginRes || !loginRes.ok) {
+    return { ok: false, message: (loginRes && loginRes.errMsg) || 'Sai tài khoản hoặc mật khẩu' };
+  }
+
+  const { $home, afterLoginUrl, cookie } = loginRes;
   const rawFullName = $home('#PageHeader1_lblUserFullName').text().trim();
   const displayName = rawFullName.replace(/\(.*?\)/g, '').trim() || username.toUpperCase();
 
-  // 3. Tải trang Thời khóa biểu
-  const timetableUrl = new URL('Reports/Form/StudentTimeTable.aspx', afterLoginUrl).toString();
-  const step3 = await requestFollowCookies(client, 'GET', timetableUrl, { cookie });
+  // 3. Tải trang Thời khóa biểu (dùng URL gốc của cổng để tránh bị lệch path khi login redirect vào StudyRegister/)
+  const step3 = await requestFollowCookies(client, 'GET', PORTAL_TIMETABLE_URL, { cookie });
   const studentSchedule = parseGridRegistered(step3.res.data);
 
   return {
