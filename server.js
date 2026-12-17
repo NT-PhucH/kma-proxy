@@ -173,6 +173,9 @@ async function attemptPortalLogin(client, username, passwordValue) {
   form.set('txtPassword', passwordValue);
   form.set('btnSubmit', btnSubmitVal);
 
+  const s1Status = step1.res.status;
+  const hasVS = form.has('__VIEWSTATE') && form.get('__VIEWSTATE').length > 0;
+
   // 2. POST đăng nhập (giữ nguyên cookie khi redirect sang Home.aspx)
   const step2 = await requestFollowCookies(client, 'POST', loginUrl, {
     data: form.toString(),
@@ -185,12 +188,15 @@ async function attemptPortalLogin(client, username, passwordValue) {
   });
 
   cookie = step2.cookie;
+  const s2Status = step2.res.status;
   const afterLoginUrl = step2.finalUrl;
   const $home = cheerio.load(step2.res.data);
   const errMsg = $home('#lblErrorInfo').text().trim();
   const ok = !errMsg && !afterLoginUrl.toLowerCase().includes('login.aspx');
+  const title = $home('title').text().replace(/\s+/g, ' ').trim();
+  const snippet = ok ? '' : $home('body').text().replace(/\s+/g, ' ').trim().slice(0, 180);
 
-  return { ok, errMsg, afterLoginUrl, cookie, $home };
+  return { ok, errMsg, afterLoginUrl, cookie, $home, s1Status, s2Status, hasVS, title, snippet };
 }
 
 async function fetchKmaSchedule(username, password) {
@@ -215,8 +221,11 @@ async function fetchKmaSchedule(username, password) {
   for (let i = 0; i < candidates.length; i++) {
     loginRes = await attemptPortalLogin(client, username, candidates[i]);
     console.log(
-      `[DEBUG] attempt=${i + 1}/${candidates.length} | pwdLen=${rawPassword.length} | alreadyMd5=${alreadyMd5} | finalUrl=${loginRes.afterLoginUrl} | errMsg="${loginRes.errMsg}"`
+      `[DEBUG] attempt=${i + 1}/${candidates.length} | s1=${loginRes.s1Status} | hasVS=${loginRes.hasVS} | s2=${loginRes.s2Status} | pwdLen=${rawPassword.length} | alreadyMd5=${alreadyMd5} | finalUrl=${loginRes.afterLoginUrl} | errMsg="${loginRes.errMsg}" | title="${loginRes.title}"`
     );
+    if (!loginRes.ok && loginRes.snippet) {
+      console.log(`[DEBUG BODY] ${loginRes.snippet}`);
+    }
     if (loginRes.ok) break;
   }
 
